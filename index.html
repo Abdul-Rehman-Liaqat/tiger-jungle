@@ -137,7 +137,7 @@ addEventListener('pointerdown', e => {
   if (mode === 'title' || (mode === 'party' && partyTime > 3)) startRound();
 });
 addEventListener('pointermove', e => { if (finger !== null) finger = e.clientY; });
-for (const end of ['pointerup', 'pointercancel']) addEventListener(end, () => { finger = null; });
+for (const end of ['pointerup', 'pointercancel']) addEventListener(end, () => { finger = null; wakeAudio(); });
 addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('keyup', e => { if (e.key in keys) keys[e.key] = false; });
 addEventListener('blur', () => { keys.ArrowUp = keys.ArrowDown = false; });
