@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Little Trains</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #dcecf5; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ====== CHANGE THESE TOGETHER ======
+const TRAINS = [
+  { sign: 'U',    say: 'U-Bahn',  color: '#2f6fd0', back: '#c9cfe0', speed: 1,   riders: ['🐯', '🐻', '🐰'] },
+  { sign: 'S',    say: 'S-Bahn',  color: '#2e9e5b', back: '#dff0e2', speed: 1,   riders: ['🐸', '🐼', '🦊'] },
+  { sign: 'Tram', say: 'Tram',    color: '#e8a21c', back: '#f7ecd6', speed: 0.9, riders: ['🐶', '🐱', '🐷'] },
+  { sign: 'ICE',  say: 'I C E',   color: '#f7f7f7', back: '#dcecf5', speed: 1.7, riders: ['🦁', '🐵', '🐨'] },
+];
+// The skills, easiest first. Add #3 to the address to start at the third one.
+const SKILLS = ['touch', 'hold', 'slide', 'both', 'wait'];
+const HOLD_SECONDS = 2.5; // gets a little longer each time all skills are done
+const RED_SECONDS = 2;    // this too
+const HELP_AFTER = 14;    // a train nobody moves starts rolling by itself
+// ===================================
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  const sharp = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth;
+  H = innerHeight;
+  canvas.width = W * sharp;
+  canvas.height = H * sharp;
+  ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- sound ----------
+let audio, speechReady = false;
+function wakeAudio() {
+  audio ??= new AudioContext();
+  audio.resume();
+}
+function note(freq, delay = 0, length = 0.15, volume = 0.13) {
+  if (audio?.state !== 'running') return;
+  const t = audio.currentTime + delay;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = 'triangle';
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+function say(text) {
+  if (!speechReady) return;
+  const words = new SpeechSynthesisUtterance(text);
+  words.lang = 'de-DE';
+  words.rate = 0.85;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(words);
+}
+
+// ---------- fingers ----------
+// Every finger is tracked by itself. One that is on a train belongs to that train
+// until it lifts, so extra fingers and resting hands never disturb the game.
+const fingers = new Map();
+let bubbles = [];
+addEventListener('pointerdown', e => {
+  wakeAudio();
+  const finger = { x: e.clientX, y: e.clientY, train: null, grab: 0 };
+  fingers.set(e.pointerId, finger);
+  grabTrain(finger);
+  if (!finger.train && bubbles.length < 30) bubbles.push({ x: finger.x, y: finger.y, life: 1 });
+});
+addEventListener('pointermove', e => {
+  const finger = fingers.get(e.pointerId);
+  if (finger) { finger.x = e.clientX; finger.y = e.clientY; }
+});
+for (const end of ['pointerup', 'pointercancel']) addEventListener(end, e => {
+  fingers.delete(e.pointerId);
+  wakeAudio();
+  if (end === 'pointerup' && !speechReady && 'speechSynthesis' in window) {
+    speechReady = true; // tablets allow speech only after it was started by a touch
+    speechSynthesis.speak(new SpeechSynthesisUtterance(' '));
+  }
+});
+// Tablets sometimes lose a finger in a messy touch. No touches left means no fingers.
+addEventListener('touchend', e => { if (!e.touches.length) fingers.clear(); });
+addEventListener('blur', () => fingers.clear());
+document.addEventListener('visibilitychange', () => fingers.clear());
+for (const type of ['touchstart', 'touchmove', 'gesturestart', 'contextmenu', 'dblclick'])
+  addEventListener(type, e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+
+function grabTrain(finger) {
+  const train = trains.find(t => {
+    const b = box(t);
+    return t.state === 'ready' && Math.abs(finger.x - b.x) < b.w * 0.5 + b.h * 0.4
+      && Math.abs(finger.y - b.y) < b.h;
+  });
+  if (!train) return;
+  finger.train = train;
+  finger.grab = finger.x - box(train).x;
+}
+
+// ---------- rides ----------
+let time = 0, round = 0, ride = 0, trains = [], stars = [], done = new Set(), party = 0;
+let skill = Math.max(0, Math.min(SKILLS.length, parseInt(location.hash.slice(1)) || 1) - 1);
+const rides = () => SKILLS[skill] === 'both' ? [[0, 1], [2, 3]] : [[0], [1], [2], [3]];
+
+function startRide() {
+  trains = rides()[ride].map((kind, i) => ({
+    ...TRAINS[kind], kind, lane: i, dir: i ? -1 : 1,
+    state: 'in', age: 0, along: 0, moving: false, stuck: 0, tick: 0, spoken: false,
+    red: SKILLS[skill] === 'wait' ? RED_SECONDS + Math.min(3, round) + Math.random() : 0,
+  }));
+}
+
+// Where a train is on the screen. x and y are its middle.
+function box(t) {
+  const two = trains.length > 1;
+  const w = Math.min(W * 0.4, H * 0.55) * (two ? 0.8 : 1) * (t.sign === 'ICE' ? 1.08 : 1);
+  const h = w * 0.4;
+  const rail = H * (two ? [0.5, 0.92][t.lane] : 0.74);
+  const from = w / 2 + W * 0.03, to = W - from;
+  let x = from + (to - from) * t.along;
+  if (t.state === 'in') x -= (1 - Math.min(1, t.age / 0.8)) ** 2 * (w + from);
+  if (t.state === 'out') x += t.age ** 2 * W * 0.7;
+  const flip = v => t.dir > 0 ? v : W - v;
+  return { x: flip(x), y: rail - h * 0.62, w, h, rail, stop: flip(to), length: to - from };
+}
+
+function update(dt) {
+  time += dt;
+  for (const b of bubbles) b.life -= dt * 1.5;
+  bubbles = bubbles.filter(b => b.life > 0);
+  for (const s of stars) { s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 250 * dt; s.life -= dt; }
+  stars = stars.filter(s => s.life > 0);
+
+  if (party > 0) {
+    party -= dt;
+    if (Math.random() < dt * 5) burst(Math.random() * W, Math.random() * H * 0.5, 5);
+    if (party > 0) return;
+    done.clear();
+    ride = 0;
+    if (++skill === SKILLS.length) { skill = 0; round++; }
+    return startRide();
+  }
+
+  for (const f of fingers.values()) if (!f.train || f.train.state === 'out') { f.train = null; grabTrain(f); }
+  for (const t of trains) moveTrain(t, dt);
+  if (!trains.every(t => t.state === 'out' && t.age > 1.3)) return;
+
+  if (++ride < rides().length) return startRide();
+  trains = [];
+  party = 3.5;
+  say('Super!');
+  [523, 659, 784, 1047].forEach((f, i) => note(f, i * 0.15, 0.3));
+}
+
+function moveTrain(t, dt) {
+  t.age += dt;
+  t.moving = false;
+  const go = state => { t.state = state; t.age = 0; };
+  if (t.state === 'in' && t.age > 0.8) go('ready');
+  else if (t.state === 'arrived' && t.age > 1.5) go('out');
+  else if (t.state === 'rolling') roll(t, dt * 0.42 * t.speed);
+  else if (t.state === 'ready') {
+    if (t.red > 0) {
+      t.red -= dt;
+      if (t.red <= 0) { note(784); note(1047, 0.12); }
+      return;
+    }
+    const mine = [...fingers.values()].filter(f => f.train === t);
+    const before = t.along;
+    if (SKILLS[skill] === 'slide') {
+      const b = box(t);
+      const wish = Math.max(0, ...mine.map(f => (f.x - f.grab - b.x) * t.dir / b.length));
+      if (wish > 0.002) roll(t, Math.min(wish, dt * 1.3));
+    } else if (mine.length && (SKILLS[skill] === 'touch' || SKILLS[skill] === 'wait')) {
+      t.state = 'rolling';
+    } else if (mine.length) {
+      roll(t, dt / (HOLD_SECONDS + Math.min(3, round)) * Math.sqrt(t.speed));
+    }
+    t.stuck = t.along > before || t.state !== 'ready' ? 0 : t.stuck + dt;
+    if (t.stuck > HELP_AFTER) roll(t, dt * 0.12);
+  }
+}
+
+function roll(t, step) {
+  t.along = Math.min(1, t.along + step);
+  t.moving = true;
+  if (!t.spoken) { t.spoken = true; say(t.say); }
+  if (Math.floor(t.along * 12) > t.tick) { t.tick++; note(t.tick % 2 ? 130 : 160, 0, 0.09, 0.08); }
+  if (t.along < 1) return;
+  t.state = 'arrived';
+  t.age = 0;
+  done.add(t.kind);
+  note(880, 0, 0.35);
+  note(660, 0.25, 0.5);
+  const b = box(t);
+  burst(b.x, b.y - b.h * 0.5, 9);
+}
+
+function burst(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, s = 80 + Math.random() * 240;
+    stars.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80, life: 1.2 });
+  }
+}
+
+// ---------- drawing ----------
+function icon(text, x, y, px, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.font = `${px}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#000';
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+function shape(color, x, y, w, h, corners) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, corners);
+  ctx.fill();
+}
+function disc(color, x, y, r) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+function words(text, x, y, px, color) {
+  ctx.font = `800 ${px}px ui-rounded, "Arial Rounded MT Bold", Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+
+function drawSign(kind, x, y, size) {
+  const { sign } = TRAINS[kind];
+  if (sign === 'U') shape('#2f6fd0', x - size / 2, y - size / 2, size, size, size * 0.12);
+  else if (sign === 'S') disc('#2e9e5b', x, y, size / 2);
+  else if (sign === 'Tram') shape('#e8a21c', x - size * 0.65, y - size / 2, size * 1.3, size, size * 0.5);
+  else shape('#fff', x - size * 0.65, y - size / 2, size * 1.3, size, size * 0.12);
+  words(sign, x, y + size * 0.04, size * (sign.length > 1 ? 0.45 : 0.75), sign === 'ICE' ? '#d5202b' : '#fff');
+}
+
+function drawTrack(t) {
+  const b = box(t);
+  shape('#8b8f98', 0, b.rail, W, b.h * 0.07, 0);
+  for (let x = b.h * 0.1; x < W; x += b.h * 0.4) shape('#a9a196', x, b.rail + b.h * 0.07, b.h * 0.2, b.h * 0.08, 2);
+  // The station: a sign on a pole, with a glowing place for the train.
+  const glow = t.state === 'ready' || t.state === 'rolling' ? 0.45 + Math.sin(time * 4) * 0.15 : 0.25;
+  shape(`rgba(255,226,120,${glow})`, b.stop - b.w * 0.54, b.y - b.h * 0.62, b.w * 1.08, b.h * 1.24, b.h * 0.2);
+  shape('#8b8f98', b.stop - b.h * 0.03, b.y - b.h * 1.0, b.h * 0.06, b.h * 0.5, 0);
+  drawSign(t.kind, b.stop, b.y - b.h * 1.1, b.h * 0.55);
+  if (SKILLS[skill] === 'slide' && t.state === 'ready') {
+    for (let i = 0; i < 4; i++) {
+      const k = (i + time * 0.8 % 1) / 4;
+      disc(`rgba(90,100,130,${0.35 * Math.sin(k * Math.PI)})`, b.x + (b.stop - b.x) * k, b.y, b.h * 0.09);
+    }
+  }
+}
+
+function drawTrain(t) {
+  const b = box(t), { w, h } = b;
+  const ice = t.sign === 'ICE';
+  ctx.save();
+  ctx.translate(b.x, b.y + (t.moving || t.state === 'rolling' ? Math.sin(time * 25) * h * 0.012 : 0));
+  ctx.scale(t.dir, 1); // drawn driving to the right
+  if (t.sign === 'Tram' || t.sign === 'S') {
+    ctx.strokeStyle = '#5b6070';
+    ctx.lineWidth = h * 0.04;
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.12, -h * 0.5); ctx.lineTo(-w * 0.04, -h * 0.63); ctx.lineTo(-w * 0.12, -h * 0.74);
+    ctx.stroke();
+  }
+  for (const x of [-0.36, -0.22, 0.18, 0.32]) {
+    disc('#3a3f4c', x * w, h * 0.5, h * 0.12);
+    disc('#c9ccd4', x * w, h * 0.5, h * 0.05);
+  }
+  const nose = ice ? [h * 0.12, h * 0.75, h * 0.2, h * 0.12] : [h * 0.18, h * 0.26, h * 0.1, h * 0.1];
+  shape(t.color, -w / 2, -h / 2, w, h * 0.95, nose);
+  shape(ice ? '#d5202b' : 'rgba(255,255,255,0.75)', -w / 2, h * 0.2, w, h * 0.09, 0);
+  shape('#2c3444', w * (ice ? 0.31 : 0.36), -h * 0.28, w * (ice ? 0.1 : 0.12), h * 0.32, [4, h * (ice ? 0.2 : 0.1), 4, 4]);
+  disc('#fff3b0', w * 0.46, h * 0.32, h * 0.055);
+  for (let i = 0; i < 3; i++) shape('#e9f5fb', w * (-0.45 + i * 0.25), -h * 0.33, w * 0.2, h * 0.44, h * 0.07);
+  ctx.restore();
+  for (let i = 0; i < 3; i++) {
+    const hop = t.state === 'arrived' ? Math.abs(Math.sin(time * 8 + i)) * h * 0.06 : 0;
+    icon(t.riders[i], b.x + t.dir * w * (-0.35 + i * 0.25), b.y - h * 0.1 - hop, h * 0.33);
+  }
+  // Fingers that hold the train make it shine.
+  if ([...fingers.values()].some(f => f.train === t) && t.state === 'ready') {
+    ctx.strokeStyle = 'rgba(255,205,60,0.9)';
+    ctx.lineWidth = h * 0.06;
+    ctx.beginPath(); ctx.roundRect(b.x - w * 0.53, b.y - h * 0.57, w * 1.06, h * 1.1, h * 0.25); ctx.stroke();
+  }
+}
+
+function drawSignal(t) {
+  if (SKILLS[skill] !== 'wait') return;
+  const s = Math.min(W, H) * 0.13, x = W * 0.42, y = H * 0.3, red = t.red > 0;
+  shape('#5b6070', x - s * 0.07, y, s * 0.14, box(t).rail - y, 0);
+  shape('#2c3444', x - s * 0.6, y - s * 1.1, s * 1.2, s * 2.2, s * 0.3);
+  const pulse = 1 + Math.sin(time * 5) * 0.06;
+  disc(red ? '#ff4b4b' : '#5a3038', x, y - s * 0.5, s * 0.42 * (red ? pulse : 1));
+  disc(red ? '#2a4a3a' : '#3ddc78', x, y + s * 0.5, s * 0.42 * (red ? 1 : pulse));
+}
+
+// The hand shows the move on the first ride, and again when a train waits long.
+function drawHint(t) {
+  if (t.state !== 'ready' || t.red > 0) return;
+  if ([...fingers.values()].some(f => f.train === t)) return;
+  if (!(ride === 0 && t.along === 0) && t.stuck < 3) return;
+  const b = box(t), size = b.h * 0.6;
+  const cycle = time % 2 / 2;
+  const x = SKILLS[skill] === 'slide' ? b.x + (b.stop - b.x) * Math.min(1, cycle * 1.3) : b.x;
+  const press = SKILLS[skill] === 'touch' || SKILLS[skill] === 'wait' ? Math.abs(Math.sin(time * 4)) * b.h * 0.2 : 0;
+  icon('👆', x, b.y + b.h * 0.45 + press, size);
+}
+
+function draw() {
+  ctx.fillStyle = trains[0]?.back ?? '#dcecf5';
+  ctx.fillRect(0, 0, W, H);
+  trains.forEach(drawTrack);
+  trains.forEach(drawSignal);
+  trains.forEach(drawTrain);
+  trains.forEach(drawHint);
+
+  const size = Math.min(W, H) * 0.075;
+  TRAINS.forEach((_, i) => {
+    ctx.save();
+    ctx.globalAlpha = done.has(i) ? 1 : 0.2;
+    const big = party > 0 ? 2 : 1;
+    const hop = party > 0 ? Math.sin(time * 6 + i) * size * 0.3 : 0;
+    drawSign(i, W / 2 + (i - 1.5) * size * 1.6 * big, (party > 0 ? H * 0.45 : size * 0.85) + hop, size * big);
+    ctx.restore();
+  });
+  if (party > 0) words('Super!', W / 2, H * 0.22, Math.min(W, H) * 0.14, '#2f6fd0');
+
+  for (const b of bubbles) {
+    ctx.strokeStyle = `rgba(255,255,255,${b.life})`;
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 15 + (1 - b.life) * 30, 0, Math.PI * 2); ctx.stroke();
+  }
+  for (const s of stars) icon('⭐', s.x, s.y, Math.min(W, H) * 0.05, s.life);
+}
+
+startRide();
+let last = performance.now();
+function frame(now) {
+  update(Math.min(0.05, Math.max(0, (now - last) / 1000)));
+  last = now;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
