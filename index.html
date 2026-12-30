@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Tiger Jungle</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1f7a3d; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ====== CHANGE THESE TOGETHER ======
+const GAME = {
+  hero: '🐅',
+  yummy: ['🍖', '🍗', '🍉', '🍌', '🥭'],
+  bumpy: ['🌵', '🪨', '🐝'],
+  speed: 260,        // how fast the jungle moves
+  heroSize: 150,
+  toWin: 10,         // snacks until the party
+  bumpyChance: 0.25, // 0 = nothing to bump into
+  micLevel: 0.02,    // smaller = hears quieter voices
+};
+// ===================================
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  const sharp = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth;
+  H = innerHeight;
+  canvas.width = W * sharp;
+  canvas.height = H * sharp;
+  ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const top_ = () => 170;
+const bottom = () => H - 130;
+
+let mode = 'title';
+let time = 0, scroll = 0, score = 0, nextThing = 0, partyTime = 0, wobble = 0;
+let things = [], sparkles = [];
+const hero = { y: H / 2, target: H / 2 };
+const keys = { ArrowUp: false, ArrowDown: false };
+
+let audio;
+function wakeAudio() {
+  audio ??= new AudioContext();
+  audio.resume();
+}
+
+// Any sound counts, in any language. The audio is only measured, never recorded or sent.
+const voice = { on: false, failed: false, loud: false, floor: 0.005, holdUntil: 0 };
+async function startVoice() {
+  if (voice.on) return;
+  wakeAudio();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+    });
+    voice.analyser = audio.createAnalyser();
+    voice.analyser.fftSize = 1024;
+    voice.samples = new Float32Array(1024);
+    voice.source = audio.createMediaStreamSource(stream);
+    voice.source.connect(voice.analyser);
+    voice.on = true;
+    voice.failed = false;
+  } catch (err) {
+    console.error('Microphone not available:', err);
+    voice.failed = true;
+  }
+}
+function listen(dt) {
+  if (!voice.on) return;
+  voice.analyser.getFloatTimeDomainData(voice.samples);
+  const level = Math.sqrt(voice.samples.reduce((sum, v) => sum + v * v, 0) / voice.samples.length);
+  // Learn the room's background noise: quickly when it gets quieter, slowly when louder.
+  voice.floor += (level - voice.floor) * Math.min(1, dt * (level < voice.floor ? 5 : 0.05));
+  if (level > Math.max(GAME.micLevel, voice.floor * 2.5)) voice.holdUntil = time + 0.25;
+  voice.loud = time < voice.holdUntil;
+  if (voice.loud && (mode === 'title' || (mode === 'party' && partyTime > 6))) startRound();
+}
+function note(freq, delay = 0, length = 0.15, type = 'triangle', slideTo = freq) {
+  if (!audio) return;
+  const t = audio.currentTime + delay;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(slideTo, t + length);
+  gain.gain.setValueAtTime(voice.on ? 0.05 : 0.15, t); // quiet, so the mic does not hear the game
+  gain.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+const sounds = {
+  yum: () => { note(520 + score * 40); note(780 + score * 40, 0.08); },
+  boing: () => note(300, 0, 0.35, 'sine', 90),
+  roar: () => note(150, 0, 0.7, 'sawtooth', 55),
+  party: () => [523, 659, 784, 1047, 784, 1047].forEach((f, i) => note(f, i * 0.14, 0.25)),
+};
+
+function startRound() {
+  mode = 'play';
+  score = 0;
+  things = [];
+  nextThing = 0.5;
+  sounds.roar();
+}
+
+addEventListener('keydown', e => {
+  if (!(e.key in keys)) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  wakeAudio();
+  keys[e.key] = true;
+  if (mode === 'title') startRound();
+  else if (mode === 'party' && partyTime > 3) startRound();
+  else hero.target += e.key === 'ArrowUp' ? -60 : 60;
+});
+// Touch: the tiger follows the finger. The microphone on the title screen turns on voice.
+let finger = null;
+addEventListener('pointerdown', e => {
+  wakeAudio();
+  if (mode === 'title' && !voice.on && Math.hypot(e.clientX - W / 2, e.clientY - H * 0.78) < 80) {
+    startVoice();
+    return;
+  }
+  finger = e.clientY;
+  if (mode === 'title' || (mode === 'party' && partyTime > 3)) startRound();
+});
+addEventListener('pointermove', e => { if (finger !== null) finger = e.clientY; });
+for (const end of ['pointerup', 'pointercancel']) addEventListener(end, () => { finger = null; });
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keyup', e => { if (e.key in keys) keys[e.key] = false; });
+addEventListener('blur', () => { keys.ArrowUp = keys.ArrowDown = false; });
+
+function burst(x, y, count, list) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, s = 100 + Math.random() * 350;
+    sparkles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, icon: pick(list) });
+  }
+}
+
+function update(dt) {
+  time += dt;
+  wobble = Math.max(0, wobble - dt);
+  listen(dt);
+  if (mode !== 'title') scroll += GAME.speed * dt;
+
+  if (finger !== null) hero.target = finger;
+  else if (voice.on && mode === 'play') hero.target += (voice.loud ? -420 : 230) * dt;
+  hero.target += ((keys.ArrowDown ? 1 : 0) - (keys.ArrowUp ? 1 : 0)) * 480 * dt;
+  hero.target = Math.max(top_(), Math.min(bottom(), hero.target));
+  hero.y += (hero.target - hero.y) * Math.min(1, dt * 12);
+
+  for (const s of sparkles) {
+    s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 300 * dt; s.life -= dt;
+  }
+  sparkles = sparkles.filter(s => s.life > 0);
+
+  if (mode === 'party') {
+    partyTime += dt;
+    if (Math.random() < dt * 4) burst(Math.random() * W, Math.random() * H * 0.6, 8, ['⭐', '🎉', '🎈', '💛']);
+  }
+  if (mode !== 'play') return;
+
+  nextThing -= dt;
+  if (nextThing <= 0) {
+    const bad = Math.random() < GAME.bumpyChance;
+    things.push({
+      x: W + 80, bad,
+      y: top_() + Math.random() * (bottom() - top_()),
+      icon: pick(bad ? GAME.bumpy : GAME.yummy),
+    });
+    nextThing = 1.3;
+  }
+
+  const hx = heroX();
+  for (const t of things) {
+    t.x -= GAME.speed * dt;
+    // Snacks are easy to catch, bumpy things are easy to miss.
+    const reach = GAME.heroSize * (t.bad ? 0.45 : 0.75);
+    if (Math.hypot(t.x - hx, t.y - hero.y) > reach) continue;
+    t.gone = true;
+    if (t.bad) {
+      wobble = 0.8;
+      sounds.boing();
+      burst(t.x, t.y, 5, ['💫']);
+    } else {
+      score++;
+      sounds.yum();
+      burst(t.x, t.y, 8, ['⭐', '✨']);
+    }
+  }
+  things = things.filter(t => !t.gone && t.x > -100);
+
+  if (score >= GAME.toWin) {
+    mode = 'party';
+    partyTime = 0;
+    things = [];
+    sounds.party();
+  }
+}
+
+const heroX = () => mode === 'play' ? Math.max(130, W * 0.18) : W / 2;
+
+function icon(text, x, y, size, { angle = 0, flip = false, alpha = 1 } = {}) {
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  if (flip) ctx.scale(-1, 1);
+  ctx.font = `${size}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#000';
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+function label(text, y, size) {
+  ctx.font = `900 ${size}px ui-rounded, "Arial Rounded MT Bold", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = size / 6;
+  ctx.strokeStyle = '#14532d';
+  ctx.strokeText(text, W / 2, y);
+  ctx.fillStyle = '#fff7c2';
+  ctx.fillText(text, W / 2, y);
+}
+
+// A repeating row of scenery that scrolls slower the further away it is.
+function row(icons, y, size, gap, depth) {
+  const offset = scroll * depth, first = Math.floor(offset / gap) - 1;
+  for (let i = first; i * gap - offset < W + gap; i++) {
+    icon(icons[((i % icons.length) + icons.length) % icons.length], i * gap - offset, y, size);
+  }
+}
+
+function draw() {
+  // Calm on purpose: plain sky, plain grass, a few faint trees to show movement.
+  ctx.fillStyle = '#d9f2e3';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = 0.25;
+  row(['🌴'], H - 165, 200, 600, 0.3);
+  ctx.restore();
+  ctx.fillStyle = '#7cc58a';
+  ctx.fillRect(0, H - 75, W, 75);
+
+  for (const t of things) icon(t.icon, t.x, t.y + Math.sin(time * 4 + t.x / 90) * 8, 90);
+
+  const size = GAME.heroSize * (mode === 'play' ? 1 + score * 0.03 : 1.7);
+  const y = mode === 'play' ? hero.y : H / 2;
+  const angle = wobble > 0 ? Math.sin(wobble * 30) * 0.4
+    : mode === 'party' ? Math.sin(time * 8) * 0.25
+    : Math.sin(time * 9) * 0.05;
+  icon(GAME.hero, heroX(), y + Math.sin(time * 9) * 6, size, { angle, flip: true });
+
+  for (const s of sparkles) icon(s.icon, s.x, s.y, 40, { alpha: Math.max(0, s.life) });
+
+  if (mode === 'title') {
+    label('TIGER JUNGLE', H * 0.17, Math.min(110, W / 9));
+    icon('🎤', W / 2, H * 0.78, 110 + Math.sin(time * 5) * 10);
+    label(voice.on ? 'ROAR!' : voice.failed ? 'No microphone: use ⬆️ ⬇️' : 'Touch to play!  🎤 = voice', H * 0.92, 40);
+  } else if (mode === 'party') {
+    label('ROAR! YOU DID IT!', H * 0.17, Math.min(100, W / 12));
+    if (partyTime > 3) icon('👆', W / 2, H * 0.83, 90 + Math.sin(time * 5) * 8);
+  } else {
+    if (voice.on) icon('🎤', 60, H - 60, voice.loud ? 100 : 60, { alpha: voice.loud ? 1 : 0.5 });
+    const gap = Math.min(62, (W - 200) / GAME.toWin);
+    for (let i = 0; i < GAME.toWin; i++) {
+      icon('⭐', 50 + i * gap, 50, gap * 0.8, { alpha: i < score ? 1 : 0.25 });
+    }
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  update(Math.min(0.05, Math.max(0, (now - last) / 1000)));
+  last = now;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
