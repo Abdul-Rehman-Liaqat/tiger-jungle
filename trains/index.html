@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>Little Trains</title>
+<title>Berlin Trains</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #dcecf5; }
   canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
@@ -15,16 +15,18 @@
 <script>
 // ====== CHANGE THESE TOGETHER ======
 const TRAINS = [
-  { sign: 'U',    say: 'U-Bahn',  color: '#2f6fd0', back: '#c9cfe0', speed: 1,   riders: ['🐯', '🐻', '🐰'] },
-  { sign: 'S',    say: 'S-Bahn',  color: '#2e9e5b', back: '#dff0e2', speed: 1,   riders: ['🐸', '🐼', '🦊'] },
-  { sign: 'Tram', say: 'Tram',    color: '#e8a21c', back: '#f7ecd6', speed: 0.9, riders: ['🐶', '🐱', '🐷'] },
-  { sign: 'ICE',  say: 'I C E',   color: '#f7f7f7', back: '#dcecf5', speed: 1.7, riders: ['🦁', '🐵', '🐨'] },
+  { sign: 'U',    line: 'U2',  say: 'U-Bahn', stop: 'Alexanderplatz',    sky: '#d3e6e2', far: '#c4dbd6', speed: 1,    riders: ['🐯', '🐻', '🐰'] },
+  { sign: 'S',    line: 'S7',  say: 'S-Bahn', stop: 'Friedrichstraße',   sky: '#e3eef5', far: '#cfdee9', speed: 1.05, riders: ['🐸', '🐼', '🦊'] },
+  { sign: 'Tram', line: 'M10', say: 'Tram',   stop: 'Warschauer Straße', sky: '#f4ecdf', far: '#e6dac6', speed: 0.9,  riders: ['🐶', '🐱', '🐷'] },
+  { sign: 'ICE',  line: 'ICE', say: 'I C E',  stop: 'Hauptbahnhof',      sky: '#dfe9f3', far: '#cbd9e7', speed: 1.25, riders: ['🦁', '🐵', '🦖'] },
 ];
-// The skills, easiest first. Add #3 to the address to start at the third one.
-const SKILLS = ['touch', 'hold', 'slide', 'both', 'wait'];
-const HOLD_SECONDS = 2.5; // gets a little longer each time all skills are done
-const RED_SECONDS = 2;    // this too
-const HELP_AFTER = 14;    // a train nobody moves starts rolling by itself
+// The skills, in order. Add #3 to the address to start at the third one.
+//   tap:   the train drives by itself, tap the red signals to make them green
+//   board: drag the animals into the train
+//   brake: hold to drive, let go in time to stop in the station
+//   match: drag the train to the station with its own sign
+const SKILLS = ['tap', 'board', 'brake', 'match'];
+const HELP_AFTER = 15; // seconds without success until the game helps
 // ===================================
 
 const canvas = document.getElementById('c');
@@ -75,10 +77,10 @@ const fingers = new Map();
 let bubbles = [];
 addEventListener('pointerdown', e => {
   wakeAudio();
-  const finger = { x: e.clientX, y: e.clientY, train: null, grab: 0 };
+  const finger = { x: e.clientX, y: e.clientY, holds: null, dx: 0, dy: 0, lastX: e.clientX, lastY: e.clientY, used: false };
   fingers.set(e.pointerId, finger);
-  grabTrain(finger);
-  if (!finger.train && bubbles.length < 30) bubbles.push({ x: finger.x, y: finger.y, life: 1 });
+  grab(finger);
+  if (!finger.holds && bubbles.length < 30) bubbles.push({ x: finger.x, y: finger.y, life: 1 });
 });
 addEventListener('pointermove', e => {
   const finger = fingers.get(e.pointerId);
@@ -99,43 +101,80 @@ document.addEventListener('visibilitychange', () => fingers.clear());
 for (const type of ['touchstart', 'touchmove', 'gesturestart', 'contextmenu', 'dblclick'])
   addEventListener(type, e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
 
-function grabTrain(finger) {
-  const train = trains.find(t => {
-    const b = box(t);
-    return t.state === 'ready' && Math.abs(finger.x - b.x) < b.w * 0.5 + b.h * 0.4
-      && Math.abs(finger.y - b.y) < b.h;
-  });
-  if (!train) return;
-  finger.train = train;
-  finger.grab = finger.x - box(train).x;
+function grab(finger) {
+  const ready = trains.filter(t => t.state === 'ready');
+  let found = null, at = null;
+  if (SKILLS[skill] === 'tap') {
+    for (const t of ready) for (const g of t.signals) {
+      const l = lightAt(t, g);
+      if (!g.red || Math.hypot(l.x - finger.x, l.y - finger.y) > l.s * 1.9) continue;
+      g.red = false;
+      finger.holds = g; // it did its job
+      note(784); note(1047, 0.1);
+      burst(l.x, l.y, 4);
+      return;
+    }
+    return;
+  }
+  if (SKILLS[skill] === 'board') {
+    const reach = ready[0] ? box(ready[0]).h * 0.55 : 0;
+    const near = a => Math.hypot(a.x - finger.x, a.y - finger.y);
+    found = at = ready.flatMap(t => t.animals)
+      .filter(a => !a.seated && near(a) < reach && !heldBy(a).length)
+      .sort((a, b) => near(a) - near(b))[0];
+  } else {
+    found = ready.find(t => {
+      const b = box(t);
+      return Math.abs(finger.x - b.x) < b.w * 0.5 + b.h * 0.4 && Math.abs(finger.y - b.y) < b.h * 0.9;
+    });
+    at = found && box(found);
+  }
+  if (!found) return;
+  finger.holds = found;
+  finger.dx = finger.x - at.x;
+  finger.dy = finger.y - at.y;
 }
+const heldBy = thing => [...fingers.values()].filter(f => f.holds === thing);
+// A used finger has to lift first. That is how the child learns to let go.
+const driving = t => heldBy(t).some(f => !f.used);
+const useUp = t => heldBy(t).forEach(f => { f.used = true; });
 
 // ---------- rides ----------
 let time = 0, round = 0, ride = 0, trains = [], stars = [], done = new Set(), party = 0;
 let skill = Math.max(0, Math.min(SKILLS.length, parseInt(location.hash.slice(1)) || 1) - 1);
-const rides = () => SKILLS[skill] === 'both' ? [[0, 1], [2, 3]] : [[0], [1], [2], [3]];
+let slots = [0, 1, 2, 3]; // which station is where, in the match skill
 
 function startRide() {
-  trains = rides()[ride].map((kind, i) => ({
-    ...TRAINS[kind], kind, lane: i, dir: i ? -1 : 1,
-    state: 'in', age: 0, along: 0, moving: false, stuck: 0, tick: 0, spoken: false,
-    red: SKILLS[skill] === 'wait' ? RED_SECONDS + Math.min(3, round) + Math.random() : 0,
+  if (SKILLS[skill] === 'match') slots = slots.map(k => [Math.random(), k]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+  trains = [ride].map(kind => ({
+    ...TRAINS[kind], kind,
+    state: 'in', age: 0, along: SKILLS[skill] === 'board' ? 0.5 : 0,
+    v: 0, stuck: 0, tick: 0, misses: 0, back: false, shake: 0, offX: 0, offY: 0, slot: -1,
+    zone: 0.6 + Math.random() * 0.3,
+    signals: [0.2, 0.5, 0.8].map(at => ({ at, red: true, high: Math.random() * 0.14 })),
+    animals: TRAINS[kind].riders.map((icon, seat) => ({ icon, seat, seated: false, x: -99, y: -99 })),
   }));
 }
 
 // Where a train is on the screen. x and y are its middle.
 function box(t) {
-  const two = trains.length > 1;
-  const w = Math.min(W * 0.4, H * 0.55) * (two ? 0.8 : 1) * (t.sign === 'ICE' ? 1.08 : 1);
+  const kindOf = SKILLS[skill], match = kindOf === 'match';
+  const w = match ? Math.min(W * 0.38, H * 0.42) : Math.min(W * (kindOf === 'board' ? 0.6 : 0.36), H * 0.55);
   const h = w * 0.4;
-  const rail = H * (two ? [0.5, 0.92][t.lane] : 0.74);
+  const rail = H * (kindOf === 'board' ? 0.55 : 0.74);
   const from = w / 2 + W * 0.03, to = W - from;
-  let x = from + (to - from) * t.along;
-  if (t.state === 'in') x -= (1 - Math.min(1, t.age / 0.8)) ** 2 * (w + from);
-  if (t.state === 'out') x += t.age ** 2 * W * 0.7;
-  const flip = v => t.dir > 0 ? v : W - v;
-  return { x: flip(x), y: rail - h * 0.62, w, h, rail, stop: flip(to), length: to - from };
+  let x = from + (to - from) * t.along + t.offX, y = (match ? H * 0.54 : rail - h * 0.62) + t.offY;
+  if (t.state === 'in') x -= (1 - Math.min(1, t.age / 0.7)) ** 2 * (w + from) * (kindOf === 'board' ? 2 : 1);
+  if (t.state === 'out') x += t.age ** 2 * W * 0.9;
+  x += Math.sin(t.shake * 40) * t.shake * h * 0.2;
+  return { x, y, w, h, rail, length: to - from, spot: a => from + (to - from) * a };
 }
+function lightAt(t, g) {
+  const b = box(t), s = Math.min(W, H) * 0.085;
+  return { x: b.spot(g.at) + b.w * 0.5 + s * 0.3, y: b.y - b.h * 0.6 - s * 1.3 - g.high * H, s };
+}
+const slotAt = i => ({ x: W * 0.97 - Math.min(W * 0.38, H * 0.42) / 2, y: H * (0.235 + 0.212 * i) });
+const tolerance = () => Math.max(0.06, 0.1 - round * 0.015);
 
 function update(dt) {
   time += dt;
@@ -154,59 +193,148 @@ function update(dt) {
     return startRide();
   }
 
-  for (const f of fingers.values()) if (!f.train || f.train.state === 'out') { f.train = null; grabTrain(f); }
-  for (const t of trains) moveTrain(t, dt);
-  if (!trains.every(t => t.state === 'out' && t.age > 1.3)) return;
+  for (const f of fingers.values()) {
+    if (f.holds?.state === 'out' || f.holds?.seated) f.holds = null;
+    // For driving, sliding onto the train is enough. Everything else needs a real touch,
+    // or a resting hand would catch things that pass by.
+    if (!f.holds && SKILLS[skill] === 'brake') grab(f);
+  }
+  for (const t of trains) {
+    t.age += dt;
+    t.shake = Math.max(0, t.shake - dt);
+    if (t.state === 'in' && t.age > 0.7) { t.state = 'ready'; t.age = 0; say(t.say); }
+    else if (t.state === 'arrived' && t.age > 1.6) { t.state = 'out'; t.age = 0; }
+    else if (t.state === 'ready') { t.stuck += dt; play[SKILLS[skill]](t, dt); }
+  }
+  if (!trains.every(t => t.state === 'out' && t.age > 1.1)) return;
 
-  if (++ride < rides().length) return startRide();
+  if (++ride < TRAINS.length) return startRide();
   trains = [];
   party = 3.5;
   say('Super!');
   [523, 659, 784, 1047].forEach((f, i) => note(f, i * 0.15, 0.3));
 }
 
-function moveTrain(t, dt) {
-  t.age += dt;
-  t.moving = false;
-  const go = state => { t.state = state; t.age = 0; };
-  if (t.state === 'in' && t.age > 0.8) go('ready');
-  else if (t.state === 'arrived' && t.age > 1.5) go('out');
-  else if (t.state === 'rolling') roll(t, dt * 0.42 * t.speed);
-  else if (t.state === 'ready') {
-    if (t.red > 0) {
-      t.red -= dt;
-      if (t.red <= 0) { note(784); note(1047, 0.12); }
+// One function for each skill. It runs while the train is ready for the child.
+const play = {
+  board(t, dt) {
+    const b = box(t);
+    for (const a of t.animals) {
+      if (a.seated) continue;
+      const home = {
+        x: W * (0.2 + a.seat * 0.3) + Math.sin(time * (1 + round * 0.3) + a.seat * 2) * W * 0.07,
+        y: H * 0.8 - Math.abs(Math.sin(time * 4 + a.seat)) * b.h * 0.12,
+      };
+      if (a.x < 0) { a.x = home.x; a.y = home.y; }
+      const f = heldBy(a)[0];
+      if (f) { a.x = f.x - f.dx; a.y = f.y - f.dy; }
+      else { a.x += (home.x - a.x) * Math.min(1, dt * 6); a.y += (home.y - a.y) * Math.min(1, dt * 6); }
+      const inside = Math.abs(a.x - b.x) < b.w * 0.55 && a.y < b.y + b.h * 0.62 && a.y > b.y - b.h;
+      if (!inside && t.stuck < HELP_AFTER) continue;
+      a.seated = true;
+      t.stuck = 0;
+      note(500 + a.seat * 130); note(750 + a.seat * 130, 0.09);
+      burst(b.x + b.w * (-0.35 + a.seat * 0.25), b.y, 4);
+    }
+    if (t.animals.every(a => a.seated)) arrive(t);
+  },
+
+  match(t, dt) {
+    const at = slots.indexOf(t.kind), home = slotAt(at), hands = heldBy(t);
+    // The finger that moves most is the one that drags. Resting fingers change nothing.
+    let moveX = 0, moveY = 0;
+    for (const f of hands) {
+      const x = f.x - f.lastX, y = f.y - f.lastY;
+      f.lastX = f.x;
+      f.lastY = f.y;
+      if (Math.hypot(x, y) > Math.hypot(moveX, moveY)) { moveX = x; moveY = y; }
+    }
+    t.offX += moveX;
+    t.offY += moveY;
+    const b = box(t);
+    const near = i => Math.abs(b.x + b.w * 0.3 - slotAt(i).x) < b.w * 0.75 && Math.abs(b.y - slotAt(i).y) < H * 0.1;
+    if (hands.length) {
+      t.held = true;
+      if (Math.hypot(b.x - home.x, b.y - home.y) > H * 0.05) return;
+    }
+    if (t.held) {
+      t.held = false;
+      const slot = [0, 1, 2, 3].find(near) ?? -1;
+      if (slot === at) {
+        t.offX += home.x - b.x;
+        t.offY += home.y - b.y;
+        t.slot = at;
+        return arrive(t);
+      }
+      if (slot >= 0) { oops(t); t.back = true; }
+    }
+    if (!t.back) return;
+    const keep = 1 - Math.min(1, dt * 5);
+    t.offX *= keep;
+    t.offY *= keep;
+    if (Math.hypot(t.offX, t.offY) < 5) t.back = false;
+  },
+
+  brake(t, dt) {
+    if (t.back) {
+      t.along -= dt * 0.35;
+      if (t.along <= Math.max(0, t.zone - 0.5)) t.back = false;
       return;
     }
-    const mine = [...fingers.values()].filter(f => f.train === t);
-    const before = t.along;
-    if (SKILLS[skill] === 'slide') {
-      const b = box(t);
-      const wish = Math.max(0, ...mine.map(f => (f.x - f.grab - b.x) * t.dir / b.length));
-      if (wish > 0.002) roll(t, Math.min(wish, dt * 1.3));
-    } else if (mine.length && (SKILLS[skill] === 'touch' || SKILLS[skill] === 'wait')) {
-      t.state = 'rolling';
-    } else if (mine.length) {
-      roll(t, dt / (HOLD_SECONDS + Math.min(3, round)) * Math.sqrt(t.speed));
+    const hold = driving(t), top = 0.36 * t.speed;
+    const gap = t.along - t.zone, inZone = Math.abs(gap) < tolerance();
+    // After two misses the train brakes by itself in the station.
+    if (t.misses >= 2 && inZone && gap > -0.02) { t.v = 0; return arrive(t); }
+    t.v = hold ? Math.min(top, t.v + dt * 0.5) : Math.max(0, t.v - dt * 1.1);
+    drive(t, t.v * dt);
+    if (t.v === 0 && inZone) return arrive(t);
+    if (t.along - t.zone < tolerance() + 0.02 && t.along < 1) return;
+    if (t.along < 1 && !hold && t.v > 0) return;
+    t.misses++;
+    t.v = 0;
+    t.back = true;
+    useUp(t);
+    oops(t);
+  },
+
+  tap(t, dt) {
+    const next = t.signals.find(g => g.red);
+    if (next && t.along >= next.at - 0.03) {
+      if (t.v > 0) { t.v = 0; oops(t); }
+      if (t.stuck > HELP_AFTER) next.red = false;
+      return;
     }
-    t.stuck = t.along > before || t.state !== 'ready' ? 0 : t.stuck + dt;
-    if (t.stuck > HELP_AFTER) roll(t, dt * 0.12);
-  }
+    t.v = (0.21 + round * 0.04) * t.speed;
+    drive(t, t.v * dt);
+    if (t.along >= 1) arrive(t);
+  },
+};
+
+function drive(t, step) {
+  if (step <= 0) return;
+  t.along = Math.min(1, t.along + step);
+  t.stuck = 0;
+  if (Math.floor(t.along * 12) <= t.tick) return;
+  t.tick = Math.floor(t.along * 12);
+  note(t.tick % 2 ? 130 : 160, 0, 0.09, 0.08);
 }
 
-function roll(t, step) {
-  t.along = Math.min(1, t.along + step);
-  t.moving = true;
-  if (!t.spoken) { t.spoken = true; say(t.say); }
-  if (Math.floor(t.along * 12) > t.tick) { t.tick++; note(t.tick % 2 ? 130 : 160, 0, 0.09, 0.08); }
-  if (t.along < 1) return;
+function arrive(t) {
   t.state = 'arrived';
   t.age = 0;
   done.add(t.kind);
+  say(t.stop);
   note(880, 0, 0.35);
   note(660, 0.25, 0.5);
   const b = box(t);
   burst(b.x, b.y - b.h * 0.5, 9);
+}
+
+// Not a failure, only a funny wobble and another try.
+function oops(t) {
+  t.shake = 0.5;
+  note(240, 0, 0.2);
+  note(180, 0.12, 0.25);
 }
 
 function burst(x, y, count) {
@@ -249,94 +377,186 @@ function words(text, x, y, px, color) {
 
 function drawSign(kind, x, y, size) {
   const { sign } = TRAINS[kind];
-  if (sign === 'U') shape('#2f6fd0', x - size / 2, y - size / 2, size, size, size * 0.12);
-  else if (sign === 'S') disc('#2e9e5b', x, y, size / 2);
-  else if (sign === 'Tram') shape('#e8a21c', x - size * 0.65, y - size / 2, size * 1.3, size, size * 0.5);
+  if (sign === 'U') shape('#1f5fae', x - size / 2, y - size / 2, size, size, 0);
+  else if (sign === 'S') disc('#1a8a4a', x, y, size / 2);
+  else if (sign === 'Tram') shape('#d0202e', x - size * 0.65, y - size / 2, size * 1.3, size, size * 0.1);
   else shape('#fff', x - size * 0.65, y - size / 2, size * 1.3, size, size * 0.12);
   words(sign, x, y + size * 0.04, size * (sign.length > 1 ? 0.45 : 0.75), sign === 'ICE' ? '#d5202b' : '#fff');
 }
 
-function drawTrack(t) {
-  const b = box(t);
+// Berlin, pale and far away: old houses, the Brandenburg Gate and the TV tower.
+// The U-Bahn is under the ground, so it gets station tiles.
+function drawCity(kind, ground) {
+  const { sign, far } = TRAINS[kind], u = Math.min(H * 0.62, W * 0.8);
+  if (sign === 'U') {
+    ctx.strokeStyle = far;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    const tile = u * 0.13;
+    for (let y = ground; y > 0; y -= tile) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    for (let x = tile / 2; x < W; x += tile) { ctx.moveTo(x, 0); ctx.lineTo(x, ground); }
+    ctx.stroke();
+    return;
+  }
+  const block = (x, w, h, y = 0) => shape(far, x, ground - y - h, w, h, 0);
+  const heights = [0.2, 0.27, 0.22, 0.3, 0.24];
+  for (let i = 0, x = W * 0.62; x < W; i++, x += u * 0.17) block(x, u * 0.165, u * heights[i % 5]);
+  const tower = W * 0.52;
+  ctx.fillStyle = far;
+  ctx.beginPath();
+  ctx.moveTo(tower - u * 0.035, ground); ctx.lineTo(tower - u * 0.012, ground - u * 0.7);
+  ctx.lineTo(tower + u * 0.012, ground - u * 0.7); ctx.lineTo(tower + u * 0.035, ground);
+  ctx.fill();
+  disc(far, tower, ground - u * 0.68, u * 0.06);
+  block(tower - u * 0.006, u * 0.012, u * 0.26, u * 0.7);
+  const gate = W * 0.06, g = u * 0.5;
+  for (let i = 0; i < 6; i++) block(gate + i * g * 0.184, g * 0.08, g * 0.42);
+  block(gate - g * 0.03, g * 1.06, g * 0.13, g * 0.41);
+  block(gate + g * 0.3, g * 0.4, g * 0.07, g * 0.53);
+  icon('🐎', gate + g * 0.5, ground - g * 0.69, g * 0.17, 0.22);
+}
+
+function drawRail(b) {
   shape('#8b8f98', 0, b.rail, W, b.h * 0.07, 0);
   for (let x = b.h * 0.1; x < W; x += b.h * 0.4) shape('#a9a196', x, b.rail + b.h * 0.07, b.h * 0.2, b.h * 0.08, 2);
-  // The station: a sign on a pole, with a glowing place for the train.
-  const glow = t.state === 'ready' || t.state === 'rolling' ? 0.45 + Math.sin(time * 4) * 0.15 : 0.25;
-  shape(`rgba(255,226,120,${glow})`, b.stop - b.w * 0.54, b.y - b.h * 0.62, b.w * 1.08, b.h * 1.24, b.h * 0.2);
-  shape('#8b8f98', b.stop - b.h * 0.03, b.y - b.h * 1.0, b.h * 0.06, b.h * 0.5, 0);
-  drawSign(t.kind, b.stop, b.y - b.h * 1.1, b.h * 0.55);
-  if (SKILLS[skill] === 'slide' && t.state === 'ready') {
-    for (let i = 0; i < 4; i++) {
-      const k = (i + time * 0.8 % 1) / 4;
-      disc(`rgba(90,100,130,${0.35 * Math.sin(k * Math.PI)})`, b.x + (b.stop - b.x) * k, b.y, b.h * 0.09);
-    }
+}
+
+function drawStation(t) {
+  const b = box(t), kindOf = SKILLS[skill];
+  if (kindOf === 'match') {
+    slots.forEach((kind, i) => {
+      const at = slotAt(i), help = kind === t.kind && t.state === 'ready' && t.stuck > 7;
+      const glow = help ? 0.75 + Math.sin(time * 6) * 0.25 : 0.5;
+      shape(help ? `rgba(255,214,80,${glow})` : 'rgba(255,255,255,0.6)', at.x - b.w * 0.53, at.y - H * 0.095, b.w * 1.06, H * 0.19, H * 0.03);
+      if (t.slot !== i) drawSign(kind, at.x, at.y, H * 0.12);
+    });
+    return;
   }
+  drawRail(b);
+  if (kindOf === 'board') {
+    shape('#c9c3b8', 0, b.rail + b.h * 0.3, W, H, 0);
+    shape('#f3f0ea', 0, b.rail + b.h * 0.36, W, b.h * 0.05, 0);
+    drawSign(t.kind, b.x, b.y - b.h * 0.95, b.h * 0.42);
+    return;
+  }
+  const brake = kindOf === 'brake', stop = b.spot(brake ? t.zone : 1);
+  const half = b.w * 0.54 + (brake ? tolerance() * b.length : 0);
+  const glow = t.state === 'ready' ? 0.55 + Math.sin(time * 4) * 0.15 : 0.3;
+  shape(`rgba(255,214,80,${glow})`, stop - half, b.y - b.h * 0.62, half * 2, b.h * 1.24, b.h * 0.2);
+  shape('#8b8f98', stop - b.h * 0.03, b.y - b.h, b.h * 0.06, b.h * 0.5, 0);
+  drawSign(t.kind, stop, b.y - b.h * 1.08, b.h * 0.5);
+  words(t.stop, stop, b.rail + b.h * 0.31, b.h * 0.2, '#4a5060');
 }
 
 function drawTrain(t) {
-  const b = box(t), { w, h } = b;
-  const ice = t.sign === 'ICE';
+  const b = box(t), { w, h } = b, { sign } = t;
+  const rolling = t.v > 0 || t.state === 'in' || t.state === 'out' ;
   ctx.save();
-  ctx.translate(b.x, b.y + (t.moving || t.state === 'rolling' ? Math.sin(time * 25) * h * 0.012 : 0));
-  ctx.scale(t.dir, 1); // drawn driving to the right
-  if (t.sign === 'Tram' || t.sign === 'S') {
-    ctx.strokeStyle = '#5b6070';
+  ctx.translate(b.x, b.y + (rolling ? Math.sin(time * 25) * h * 0.012 : 0));
+  if (sign === 'Tram') { // power from the wire above; the U-Bahn and S-Bahn use a rail
+    ctx.strokeStyle = '#4b5060';
     ctx.lineWidth = h * 0.04;
     ctx.beginPath();
-    ctx.moveTo(-w * 0.12, -h * 0.5); ctx.lineTo(-w * 0.04, -h * 0.63); ctx.lineTo(-w * 0.12, -h * 0.74);
+    ctx.moveTo(-w * 0.12, -h * 0.5); ctx.lineTo(-w * 0.04, -h * 0.62); ctx.lineTo(-w * 0.12, -h * 0.73);
+    ctx.moveTo(-w * 0.17, -h * 0.73); ctx.lineTo(-w * 0.07, -h * 0.73);
     ctx.stroke();
   }
   for (const x of [-0.36, -0.22, 0.18, 0.32]) {
-    disc('#3a3f4c', x * w, h * 0.5, h * 0.12);
-    disc('#c9ccd4', x * w, h * 0.5, h * 0.05);
+    disc('#33373f', x * w, h * 0.5, h * 0.12);
+    disc('#b9bdc6', x * w, h * 0.5, h * 0.05);
   }
-  const nose = ice ? [h * 0.12, h * 0.75, h * 0.2, h * 0.12] : [h * 0.18, h * 0.26, h * 0.1, h * 0.1];
-  shape(t.color, -w / 2, -h / 2, w, h * 0.95, nose);
-  shape(ice ? '#d5202b' : 'rgba(255,255,255,0.75)', -w / 2, h * 0.2, w, h * 0.09, 0);
-  shape('#2c3444', w * (ice ? 0.31 : 0.36), -h * 0.28, w * (ice ? 0.1 : 0.12), h * 0.32, [4, h * (ice ? 0.2 : 0.1), 4, 4]);
-  disc('#fff3b0', w * 0.46, h * 0.32, h * 0.055);
-  for (let i = 0; i < 3; i++) shape('#e9f5fb', w * (-0.45 + i * 0.25), -h * 0.33, w * 0.2, h * 0.44, h * 0.07);
+  // Colours and front of the real Berlin trains.
+  const look = {
+    U:    { top: '#f6c900', low: '#f6c900', stripe: '#3a3d44', nose: [0.1, 0.16, 0.06, 0.06] },
+    S:    { top: '#dfa53c', low: '#9c1f2e', stripe: '#7c1522', nose: [0.1, 0.3, 0.08, 0.06] },
+    Tram: { top: '#f6c900', low: '#f6c900', stripe: '#ffffff', nose: [0.12, 0.45, 0.14, 0.1] },
+    ICE:  { top: '#f8f8f8', low: '#f8f8f8', stripe: '#e2001a', nose: [0.12, 0.75, 0.2, 0.1] },
+  }[sign];
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(-w / 2, -h / 2, w, h * 0.95, look.nose.map(n => n * h));
+  ctx.clip();
+  shape(look.top, -w / 2, -h / 2, w, h, 0);
+  shape(look.low, -w / 2, h * 0.14, w, h * 0.4, 0);
+  if (sign !== 'S') shape(look.stripe, -w / 2, h * (sign === 'U' ? 0.36 : 0.2), w, h * (sign === 'U' ? 0.1 : 0.07), 0);
+  shape('#23262d', -w / 2, -h * 0.37, w * (sign === 'ICE' ? 0.92 : 0.8), h * 0.5, 0);
+  shape('#23262d', w * (sign === 'ICE' ? 0.32 : 0.36), -h * 0.37, w * (sign === 'ICE' ? 0.1 : 0.14), h * 0.5, [0, h * 0.18, 0, 0]);
+  if (sign === 'Tram') for (const x of [-0.245, 0.255]) shape('#4b4f59', w * x, -h / 2, w * 0.035, h, 0);
   ctx.restore();
-  for (let i = 0; i < 3; i++) {
-    const hop = t.state === 'arrived' ? Math.abs(Math.sin(time * 8 + i)) * h * 0.06 : 0;
-    icon(t.riders[i], b.x + t.dir * w * (-0.35 + i * 0.25), b.y - h * 0.1 - hop, h * 0.33);
+  disc('#fff6c8', w * 0.455, h * 0.28, h * 0.055);
+  for (let i = 0; i < 3; i++) shape('#e6f3fa', w * (-0.45 + i * 0.25), -h * 0.33, w * 0.2, h * 0.42, h * 0.05);
+  ctx.restore();
+
+  if (sign !== 'ICE') shape('#23262d', b.x - w * 0.11, b.y + h * 0.17, w * 0.18, h * 0.19, h * 0.04);
+  words(t.line, b.x - w * 0.02, b.y + h * (sign === 'ICE' ? 0.35 : 0.27), h * 0.16, sign === 'ICE' ? '#8a8f99' : '#ffd84a');
+  for (const a of t.animals) {
+    if (SKILLS[skill] === 'board' && !a.seated) continue;
+    const hop = t.state === 'arrived' ? Math.abs(Math.sin(time * 8 + a.seat)) * h * 0.06 : 0;
+    icon(a.icon, b.x + w * (-0.35 + a.seat * 0.25), b.y - h * 0.11 - hop, h * 0.32);
   }
-  // Fingers that hold the train make it shine.
-  if ([...fingers.values()].some(f => f.train === t) && t.state === 'ready') {
-    ctx.strokeStyle = 'rgba(255,205,60,0.9)';
+  if (t.state === 'ready' && driving(t)) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
     ctx.lineWidth = h * 0.06;
     ctx.beginPath(); ctx.roundRect(b.x - w * 0.53, b.y - h * 0.57, w * 1.06, h * 1.1, h * 0.25); ctx.stroke();
   }
 }
 
-function drawSignal(t) {
-  if (SKILLS[skill] !== 'wait') return;
-  const s = Math.min(W, H) * 0.13, x = W * 0.42, y = H * 0.3, red = t.red > 0;
-  shape('#5b6070', x - s * 0.07, y, s * 0.14, box(t).rail - y, 0);
-  shape('#2c3444', x - s * 0.6, y - s * 1.1, s * 1.2, s * 2.2, s * 0.3);
-  const pulse = 1 + Math.sin(time * 5) * 0.06;
-  disc(red ? '#ff4b4b' : '#5a3038', x, y - s * 0.5, s * 0.42 * (red ? pulse : 1));
-  disc(red ? '#2a4a3a' : '#3ddc78', x, y + s * 0.5, s * 0.42 * (red ? 1 : pulse));
+function drawAnimals(t) {
+  if (SKILLS[skill] !== 'board' || t.state !== 'ready') return;
+  const size = box(t).h * 0.5;
+  for (const a of t.animals) if (!a.seated && a.x > 0) icon(a.icon, a.x, a.y, size * (heldBy(a).length ? 1.25 : 1));
+}
+
+function drawSignals(t) {
+  if (SKILLS[skill] !== 'tap') return;
+  const b = box(t);
+  for (const g of t.signals) {
+    const { x, y, s } = lightAt(t, g);
+    const passed = t.along > g.at;
+    ctx.save();
+    ctx.globalAlpha = passed ? 0.35 : 1;
+    shape('#5b6070', x - s * 0.07, y, s * 0.14, b.rail - y, 0);
+    shape('#23262d', x - s * 0.6, y - s * 1.1, s * 1.2, s * 2.2, s * 0.3);
+    disc(g.red ? '#ff4040' : '#5a3038', x, y - s * 0.5, s * 0.42 * (g.red ? 1 + Math.sin(time * 5) * 0.08 : 1));
+    disc(g.red ? '#2a4a3a' : '#3ddc78', x, y + s * 0.5, s * 0.42);
+    ctx.restore();
+  }
 }
 
 // The hand shows the move on the first ride, and again when a train waits long.
 function drawHint(t) {
-  if (t.state !== 'ready' || t.red > 0) return;
-  if ([...fingers.values()].some(f => f.train === t)) return;
-  if (!(ride === 0 && t.along === 0) && t.stuck < 3) return;
-  const b = box(t), size = b.h * 0.6;
-  const cycle = time % 2 / 2;
-  const x = SKILLS[skill] === 'slide' ? b.x + (b.stop - b.x) * Math.min(1, cycle * 1.3) : b.x;
-  const press = SKILLS[skill] === 'touch' || SKILLS[skill] === 'wait' ? Math.abs(Math.sin(time * 4)) * b.h * 0.2 : 0;
-  icon('👆', x, b.y + b.h * 0.45 + press, size);
+  if (t.state !== 'ready' || t.back) return;
+  if (!(ride === 0 && t.along <= 0.5) && t.stuck < 4) return;
+  const b = box(t), size = Math.min(W, H) * 0.12, k = Math.min(1, time % 2 / 1.4);
+  if (SKILLS[skill] === 'board') {
+    const a = t.animals.find(a => !a.seated);
+    if (!a || [...fingers.values()].some(f => f.holds)) return;
+    return icon('👆', a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k + size * 0.5, size);
+  }
+  if (SKILLS[skill] === 'tap') {
+    const g = t.signals.find(g => g.red);
+    if (!g) return;
+    const l = lightAt(t, g);
+    return icon('👆', l.x, l.y + size * 0.6 + Math.abs(Math.sin(time * 4)) * size * 0.4, size);
+  }
+  if (driving(t)) return;
+  if (SKILLS[skill] === 'match') {
+    const at = slotAt(slots.indexOf(t.kind));
+    return icon('👆', b.x + (at.x - b.x) * k, b.y + (at.y - b.y) * k + size * 0.5, size);
+  }
+  if (SKILLS[skill] === 'brake' && t.v > 0) return;
+  icon('👆', b.x, b.y + b.h * 0.5, size);
 }
 
 function draw() {
-  ctx.fillStyle = trains[0]?.back ?? '#dcecf5';
+  const first = trains[0];
+  ctx.fillStyle = first?.sky ?? '#e3eef5';
   ctx.fillRect(0, 0, W, H);
-  trains.forEach(drawTrack);
-  trains.forEach(drawSignal);
+  drawCity(first?.kind ?? 1, !first || SKILLS[skill] === 'match' ? H : box(trains.at(-1)).rail);
+  trains.forEach(drawStation);
+  trains.forEach(drawSignals);
   trains.forEach(drawTrain);
+  trains.forEach(drawAnimals);
   trains.forEach(drawHint);
 
   const size = Math.min(W, H) * 0.075;
