@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Tiger Juice</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #cfe6f2; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ====== CHANGE THESE TOGETHER ======
+const FRUITS = [
+  { name: 'Wassermelone', skin: '#2f8f46', flesh: '#f2495c', rim: '#d9f2c4', size: 1.25 },
+  { name: 'Orange',       skin: '#f58a1f', flesh: '#ffb347', rim: '#fff0d0', size: 1 },
+  { name: 'Kiwi',         skin: '#8a6239', flesh: '#8fce3f', rim: '#76b52c', size: 0.9 },
+  { name: 'Apfel',        skin: '#d92b2b', flesh: '#fff3cf', rim: '#fff9e6', size: 1 },
+  { name: 'Zitrone',      skin: '#f7d51d', flesh: '#fff07a', rim: '#fffbe0', size: 0.9 },
+  { name: 'Kokosnuss',    skin: '#6b4226', flesh: '#ffffff', rim: '#f3ead9', size: 1.1 },
+];
+// The stages, in order. Add #3 to the address to start at the third one.
+//   one:   one fruit at a time
+//   many:  bunches of fruit, good for many fingers
+//   wish:  the tiger asks for one kind of fruit
+//   giant: one huge fruit that needs many cuts
+const STAGES = [
+  { name: 'one', goal: 8 },
+  { name: 'many', goal: 18 },
+  { name: 'wish', goal: 9 },
+  { name: 'giant', goal: 24 },
+];
+const SPEED = 1;           // 0.8 = slower fruit
+const CUTS_PER_GIANT = 8;
+// ===================================
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, unit;
+function resize() {
+  const sharp = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth;
+  H = innerHeight;
+  unit = Math.min(W, H);
+  canvas.width = W * sharp;
+  canvas.height = H * sharp;
+  ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ---------- sound ----------
+let audio, speechReady = false;
+function wakeAudio() {
+  audio ??= new AudioContext();
+  audio.resume();
+}
+function note(freq, delay = 0, length = 0.15, slideTo = freq, volume = 0.13) {
+  if (audio?.state !== 'running') return;
+  const t = audio.currentTime + delay;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(slideTo, t + length);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+function say(text, important = false) {
+  if (!speechReady || (speechSynthesis.speaking && !important)) return;
+  const words = new SpeechSynthesisUtterance(text);
+  words.lang = 'de-DE';
+  words.rate = 0.85;
+  if (important) speechSynthesis.cancel();
+  speechSynthesis.speak(words);
+}
+
+// ---------- fingers ----------
+// Every finger is its own knife. Only a moving finger or a fresh touch cuts,
+// so a resting hand does nothing.
+const fingers = new Map();
+addEventListener('pointerdown', e => {
+  wakeAudio();
+  const finger = { x: e.clientX, y: e.clientY, trail: [] };
+  fingers.set(e.pointerId, finger);
+  slice(finger.x, finger.y, finger.x, finger.y);
+});
+addEventListener('pointermove', e => {
+  const f = fingers.get(e.pointerId);
+  if (!f || Math.hypot(e.clientX - f.x, e.clientY - f.y) < 4) return;
+  slice(f.x, f.y, e.clientX, e.clientY);
+  f.trail.push({ x: f.x, y: f.y, life: 1 });
+  f.x = e.clientX;
+  f.y = e.clientY;
+});
+for (const end of ['pointerup', 'pointercancel']) addEventListener(end, e => {
+  fingers.delete(e.pointerId);
+  wakeAudio();
+  if (end === 'pointerup' && !speechReady && 'speechSynthesis' in window) {
+    speechReady = true; // tablets allow speech only after it was started by a touch
+    speechSynthesis.speak(new SpeechSynthesisUtterance(' '));
+  }
+});
+addEventListener('touchend', e => { if (!e.touches.length) fingers.clear(); });
+addEventListener('blur', () => fingers.clear());
+document.addEventListener('visibilitychange', () => fingers.clear());
+for (const type of ['touchstart', 'touchmove', 'gesturestart', 'contextmenu', 'dblclick'])
+  addEventListener(type, e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+
+// ---------- game ----------
+let time = 0, round = 0, count = 0, nextThrow = 0.6, idle = 0, party = 0, wish = null, gulp = 0;
+let stage = Math.max(0, Math.min(STAGES.length, parseInt(location.hash.slice(1)) || 1) - 1);
+let fruits = [], pieces = [], stains = [], drops = [], juice = [];
+
+const now = () => STAGES[stage];
+const radius = kind => unit * 0.105 * FRUITS[kind].size;
+const gravity = () => H * 0.5 * SPEED * SPEED * (1 + Math.min(3, round) * 0.15);
+
+function throwFruit(kind) {
+  const r = radius(kind), g = gravity();
+  const x = rand(W * 0.15, W * 0.85), rise = H * rand(0.6, 0.8) + r;
+  const vy = -Math.sqrt(2 * g * rise), flight = -2 * vy / g;
+  fruits.push({ kind, r, x, y: H + r, vx: (rand(W * 0.2, W * 0.8) - x) / flight, vy, rot: rand(0, 6), spin: rand(-1.5, 1.5), cuts: [], rest: 0 });
+}
+function throwGiant() {
+  const kind = [0, 1, 2, 5][Math.floor(Math.random() * 4)];
+  fruits.push({ kind, r: unit * 0.27, giant: true, x: W / 2, y: H * 1.4, vx: 0, vy: 0, rot: 0, spin: 0.3, cuts: [], rest: 0 });
+  say(FRUITS[kind].name, true);
+}
+function newWish() {
+  let next;
+  do next = Math.floor(Math.random() * FRUITS.length); while (next === wish);
+  wish = next;
+  say(FRUITS[wish].name + ', bitte!', true);
+}
+
+function throwMore(dt) {
+  if (now().name === 'giant') { if (!fruits.length) throwGiant(); return; }
+  if (now().name === 'wish' && wish === null) newWish();
+  nextThrow -= dt;
+  if (nextThrow > 0) return;
+  const any = () => Math.floor(Math.random() * FRUITS.length);
+  if (now().name === 'one') {
+    if (!fruits.length) throwFruit(any());
+    nextThrow = 0.4;
+  } else if (now().name === 'many') {
+    for (let i = 0; i < 3 + Math.min(2, round); i++) throwFruit(any());
+    nextThrow = 2;
+  } else {
+    throwFruit(wish);
+    throwFruit((wish + 1 + Math.floor(Math.random() * (FRUITS.length - 1))) % FRUITS.length);
+    nextThrow = 1.8;
+  }
+}
+
+// The knife is the line between two finger positions, so fast swipes never jump over a fruit.
+function slice(x1, y1, x2, y2) {
+  if (party > 0) return;
+  const dx = x2 - x1, dy = y2 - y1, length = dx * dx + dy * dy;
+  const angle = length ? Math.atan2(dy, dx) : rand(-0.6, 0.6);
+  for (const f of [...fruits]) {
+    const k = length ? Math.max(0, Math.min(1, ((f.x - x1) * dx + (f.y - y1) * dy) / length)) : 0;
+    if (Math.hypot(f.x - x1 - dx * k, f.y - y1 - dy * k) > f.r * (f.giant ? 1 : 1.2)) continue;
+    if (f.giant) cutGiant(f, angle); else cutFruit(f, angle);
+    if (party > 0) return;
+  }
+}
+
+function cutFruit(f, angle) {
+  fruits.splice(fruits.indexOf(f), 1);
+  split(f, angle);
+  splash(f.kind, f.x, f.y, f.r, 8);
+  if (now().name === 'wish' && f.kind !== wish) return note(260, 0, 0.12); // fun to cut, but not what the tiger wants
+  say(FRUITS[f.kind].name);
+  pour(f.kind);
+  if (now().name === 'wish' && count && count % 3 === 0 && party <= 0) newWish();
+}
+
+function cutGiant(f, angle) {
+  if (f.rest > 0 || f.y > H) return;
+  f.rest = 0.13;
+  f.cuts.push({ angle: angle - f.rot, off: rand(-0.4, 0.4) });
+  splash(f.kind, f.x + rand(-0.5, 0.5) * f.r, f.y + rand(-0.5, 0.5) * f.r, unit * 0.1, 6);
+  if (f.cuts.length === CUTS_PER_GIANT) {
+    fruits = [];
+    for (let i = 0; i < 6; i++)
+      split({ ...f, r: unit * 0.12, x: f.x + rand(-1, 1) * f.r * 0.6, y: f.y + rand(-1, 1) * f.r * 0.6, vy: rand(-0.5, 0) * H }, rand(0, 6));
+    splash(f.kind, f.x, f.y, f.r, 25);
+    note(200, 0, 0.4, 80, 0.2);
+  }
+  pour(f.kind);
+}
+
+function split(f, angle) {
+  for (const side of [-1, 1]) {
+    const push = unit * 0.28;
+    pieces.push({
+      kind: f.kind, r: f.r, x: f.x, y: f.y, side, rot: angle, spin: side * rand(0.8, 2),
+      vx: f.vx * 0.5 - Math.sin(angle) * push * side, vy: Math.min(0, f.vy * 0.3) + Math.cos(angle) * push * side - H * 0.12,
+    });
+  }
+}
+
+function splash(kind, x, y, r, amount) {
+  const color = kind === 3 ? '#ffd9a0' : FRUITS[kind].flesh;
+  stains.push({ x, y, r: r * 1.1, color, life: 1, blobs: Array.from({ length: 7 }, () => [rand(0, 6.3), rand(0.7, 1.5), rand(0.15, 0.4)]) });
+  for (let i = 0; i < amount; i++) {
+    const a = rand(0, 6.3), s = unit * rand(0.2, 0.9);
+    drops.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: unit * rand(0.006, 0.016), color, life: 1 });
+  }
+  if (stains.length > 14) stains.shift();
+  note(900, 0, 0.09, 300);
+}
+
+function pour(kind) {
+  count++;
+  idle = 0;
+  juice.push(kind === 3 ? '#f2cf7a' : FRUITS[kind].flesh);
+  note(420 + (count % 8) * 60, 0.05);
+  if (count < now().goal) return;
+  party = 4.5;
+  gulp = 0;
+  for (const f of fruits) split(f, rand(0, 3));
+  fruits = [];
+  say('Mmmh, lecker!', true);
+  [523, 659, 784, 1047].forEach((n, i) => note(n, 0.2 + i * 0.15, 0.3));
+}
+
+function update(dt) {
+  time += dt;
+  const g = gravity();
+  for (const f of fingers.values()) {
+    for (const p of f.trail) p.life -= dt * 5;
+    f.trail = f.trail.filter(p => p.life > 0);
+  }
+  for (const list of [pieces, drops]) for (const p of list) {
+    p.vy += g * 1.4 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.spin) p.rot += p.spin * dt;
+    if ('life' in p) p.life -= dt * 1.3;
+  }
+  pieces = pieces.filter(p => p.y < H + p.r * 2);
+  drops = drops.filter(p => p.life > 0);
+  for (const s of stains) s.life -= dt * 0.6;
+  stains = stains.filter(s => s.life > 0);
+
+  if (party > 0) {
+    party -= dt;
+    gulp = Math.min(1, gulp + dt / 3);
+    if (party > 0) return;
+    count = 0;
+    juice = [];
+    wish = null;
+    nextThrow = 0.6;
+    if (++stage === STAGES.length) { stage = 0; round++; }
+    return;
+  }
+
+  idle += dt;
+  throwMore(dt);
+  const slow = idle > 8 ? 0.7 : 1; // slower fruit when it is too hard
+  for (const f of fruits) {
+    f.rest -= dt;
+    f.rot += f.spin * dt;
+    if (f.giant) {
+      f.y += (H * 0.52 + Math.sin(time * 2) * H * 0.02 - f.y) * Math.min(1, dt * 4);
+      continue;
+    }
+    f.vy += g * dt * slow * slow;
+    f.x += f.vx * dt * slow;
+    f.y += f.vy * dt * slow;
+  }
+  fruits = fruits.filter(f => f.giant || f.vy < 0 || f.y < H + f.r * 1.5);
+}
+
+// ---------- drawing ----------
+function disc(color, x, y, r) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, Math.max(0, r), 0, Math.PI * 2);
+  ctx.fill();
+}
+function oval(color, x, y, a, b, rot = 0) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(x, y, a, b, rot, 0, Math.PI * 2);
+  ctx.fill();
+}
+function icon(text, x, y, px, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.font = `${px}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#000';
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+// Both are drawn around 0,0 with the given radius.
+function outside(kind, r) {
+  const { name, skin } = FRUITS[kind];
+  if (name === 'Zitrone') { oval(skin, 0, 0, r * 1.2, r * 0.85); oval(skin, r * 1.15, 0, r * 0.2, r * 0.17); oval(skin, -r * 1.15, 0, r * 0.2, r * 0.17); }
+  else if (name === 'Kiwi') oval(skin, 0, 0, r * 1.1, r * 0.92);
+  else if (name === 'Apfel') { disc(skin, -r * 0.28, 0, r * 0.78); disc(skin, r * 0.28, 0, r * 0.78); oval(skin, 0, r * 0.15, r * 0.8, r * 0.78); }
+  else disc(skin, 0, 0, r);
+
+  if (name === 'Wassermelone') {
+    ctx.strokeStyle = '#1d6630';
+    ctx.lineWidth = r * 0.13;
+    for (const bend of [-0.85, -0.42, 0, 0.42, 0.85]) {
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.93);
+      ctx.quadraticCurveTo(bend * r * 1.6, 0, 0, r * 0.93);
+      ctx.stroke();
+    }
+  } else if (name === 'Apfel') {
+    ctx.strokeStyle = '#6b4226';
+    ctx.lineWidth = r * 0.12;
+    ctx.beginPath(); ctx.moveTo(0, -r * 0.6); ctx.lineTo(r * 0.1, -r * 1.1); ctx.stroke();
+    oval('#4caf50', r * 0.38, -r * 0.98, r * 0.3, r * 0.14, -0.4);
+  } else if (name === 'Orange') {
+    oval('#4caf50', 0, -r * 0.88, r * 0.2, r * 0.1);
+  } else if (name === 'Kokosnuss') {
+    for (const [x, y] of [[-0.2, -0.35], [0.2, -0.35], [0, -0.05]]) disc('#3d2413', x * r, y * r, r * 0.11);
+  }
+  oval('rgba(255,255,255,0.3)', -r * 0.4, -r * 0.4, r * 0.24, r * 0.13, -0.7);
+}
+function inside(kind, r) {
+  const { name, skin, flesh, rim } = FRUITS[kind];
+  disc(skin, 0, 0, r);
+  disc(rim, 0, 0, r * 0.9);
+  disc(flesh, 0, 0, r * (name === 'Kokosnuss' ? 0.84 : 0.8));
+  if (name === 'Orange' || name === 'Zitrone') {
+    ctx.strokeStyle = rim;
+    ctx.lineWidth = r * 0.07;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4 + 0.39;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * r * 0.82, Math.sin(a) * r * 0.82); ctx.stroke();
+    }
+  } else if (name === 'Kokosnuss') disc('#dbe9ee', 0, 0, r * 0.5);
+  else {
+    if (name === 'Kiwi') disc('#eef7c8', 0, 0, r * 0.25);
+    const ring = { Wassermelone: 0.52, Kiwi: 0.42, Apfel: 0.2 }[name], seeds = name === 'Apfel' ? 5 : 12;
+    for (let i = 0; i < seeds; i++) {
+      const a = (i + 0.5) / seeds * Math.PI * 2;
+      oval('#3a2418', Math.cos(a) * r * ring, Math.sin(a) * r * ring, r * 0.075, r * 0.04, a);
+    }
+  }
+}
+
+function drawFruit(f) {
+  ctx.save();
+  ctx.translate(f.x, f.y);
+  if (f.giant && f.rest > 0) ctx.scale(1.05, 1.05);
+  ctx.rotate(f.rot);
+  outside(f.kind, f.r);
+  ctx.lineCap = 'round';
+  for (const c of f.cuts) {
+    ctx.save();
+    ctx.rotate(c.angle);
+    const y = c.off * f.r, half = Math.sqrt(f.r * f.r - y * y) * 0.85;
+    oval(FRUITS[f.kind].rim, 0, y, half, f.r * 0.085);
+    oval(FRUITS[f.kind].flesh, 0, y, half * 0.94, f.r * 0.055);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function drawPiece(p) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.rot);
+  ctx.beginPath();
+  ctx.rect(-p.r * 2, p.side > 0 ? 0 : -p.r * 2, p.r * 4, p.r * 2);
+  ctx.clip();
+  inside(p.kind, p.r);
+  ctx.restore();
+}
+
+function drawGlass(x, y, h, level) {
+  const w = h * 0.62;
+  const outline = () => {
+    ctx.beginPath();
+    ctx.moveTo(x - w / 2, y - h / 2); ctx.lineTo(x - w * 0.38, y + h / 2);
+    ctx.lineTo(x + w * 0.38, y + h / 2); ctx.lineTo(x + w / 2, y - h / 2);
+  };
+  ctx.save();
+  outline();
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fill();
+  ctx.clip();
+  const layer = h * 0.88 / now().goal, full = juice.length * layer * level;
+  juice.forEach((color, i) => {
+    const low = Math.min(full, i * layer), high = Math.min(full, (i + 1) * layer);
+    ctx.fillStyle = color;
+    if (high > low) ctx.fillRect(x - w, y + h / 2 - high - 0.5, w * 2, high - low + 1);
+  });
+  ctx.restore();
+  outline();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = h * 0.05;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+}
+
+function draw() {
+  ctx.fillStyle = '#cfe6f2';
+  ctx.fillRect(0, 0, W, H);
+  for (const s of stains) {
+    ctx.globalAlpha = Math.min(1, s.life) * 0.45;
+    disc(s.color, s.x, s.y, s.r * 0.75);
+    for (const [a, far, size] of s.blobs) disc(s.color, s.x + Math.cos(a) * s.r * far, s.y + Math.sin(a) * s.r * far, s.r * size);
+    ctx.globalAlpha = 1;
+  }
+
+  const size = unit * 0.15;
+  if (party <= 0) {
+    icon('🐯', size * 0.75, size * 0.75, size);
+    drawGlass(size * 1.95, size * 0.78, size * 1.05, 1);
+    if (now().name === 'wish' && wish !== null) {
+      disc('#fff', size * 3.45, size * 0.78, size * 0.62);
+      disc('#fff', size * 2.68, size * 1.12, size * 0.1);
+      ctx.save();
+      ctx.translate(size * 3.45, size * 0.8);
+      const r = size * 0.38 * (1 + Math.sin(time * 4) * 0.05);
+      outside(wish, r);
+      ctx.restore();
+    }
+  }
+
+  fruits.forEach(drawFruit);
+  pieces.forEach(drawPiece);
+  for (const d of drops) { ctx.globalAlpha = Math.max(0, d.life); disc(d.color, d.x, d.y, d.r); }
+  ctx.globalAlpha = 1;
+
+  if (party > 0) {
+    const big = unit * 0.42, hop = Math.abs(Math.sin(time * 5)) * unit * 0.03;
+    icon('🐯', W / 2 - big * 0.4, H * 0.5 - hop, big);
+    drawGlass(W / 2 + big * 0.55, H * 0.54 - hop, big * 0.8, 1 - gulp);
+    if (gulp >= 1) for (let i = 0; i < 5; i++) icon('💛', W / 2 + (i - 2) * big * 0.4, H * 0.2 + Math.sin(time * 5 + i) * unit * 0.02, unit * 0.09);
+  }
+
+  ctx.lineCap = 'round';
+  for (const f of fingers.values()) {
+    const path = [...f.trail, { x: f.x, y: f.y, life: 1 }];
+    for (let i = 1; i < path.length; i++) {
+      ctx.strokeStyle = `rgba(255,255,255,${path[i].life})`;
+      ctx.lineWidth = unit * 0.025 * path[i].life;
+      ctx.beginPath(); ctx.moveTo(path[i - 1].x, path[i - 1].y); ctx.lineTo(path[i].x, path[i].y); ctx.stroke();
+    }
+  }
+
+  // A hand shows the swipe at the start, and again after a long time without a cut.
+  const target = now().name === 'wish' ? fruits.find(f => f.kind === wish) : fruits[0];
+  if (party <= 0 && target && target.y < H && ((count === 0 && idle > 1) || idle > 7)) {
+    const k = time % 1.1 / 1.1 * 2 - 1;
+    icon('👆', target.x + k * target.r * 1.8, target.y + target.r * 0.5, unit * 0.13, 1.5 - Math.abs(k));
+  }
+}
+
+let last = performance.now();
+function frame(t) {
+  update(Math.min(0.05, Math.max(0, (t - last) / 1000)));
+  last = t;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
